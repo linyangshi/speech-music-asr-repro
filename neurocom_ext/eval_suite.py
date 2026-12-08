@@ -1,16 +1,21 @@
 """Unified Neurocomputing Phase-1 evaluation & single-GPU benchmark suite.
 
 Zero-training evaluation for:
-  Frontends: clean, mixed, hemp_net, hemp_net_sp (sym/asym), hdemucs, htdemucs (+ optional OA beta)
+  Frontends: clean, mixed, hemp_net, hemp_net_sp (sym/asym), hdemucs, htdemucs (+ optional OA betas)
   Backends:  wav2vec2_base, wav2vec2_large, hubert_large, whisper_base, whisper_small
   Metrics:   Corpus WER (overall + per-SNR, S/D/I), SI-SNRi (dB), STOI, WB-PESQ
   Benchmark: Unified single-GPU Params (M), RTF (10s @ 16kHz, batch=1), Peak VRAM (MiB)
 
-Supports resume on Colab disconnects via `utterances.jsonl`.
+Optimizations for Colab stability & speed:
+  - Instant skip if `summary.json` already covers all utterances (no model load).
+  - Single-pass multi-OA evaluation (`--oa-betas 0.0,0.2`) cuts HDemucs/HTDemucs time in half.
+  - Background CPU thread pool overlaps `PESQ / STOI` with GPU inference.
+  - Throttled tqdm (`mininterval=10s`) & batched Drive flushes prevent VS Code/Colab disconnects.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import gc
 import json
 import math
@@ -201,7 +206,8 @@ class FrontendRunner:
             self.params = sum(p.numel() for p in self.model.parameters())
 
     @torch.inference_mode()
-    def enhance(self, mixture: torch.Tensor, clean: torch.Tensor | None = None) -> torch.Tensor:
+    def enhance_raw(self, mixture: torch.Tensor, clean: torch.Tensor | None = None) -> torch.Tensor:
+        """Run the frontend once without OA blending."""
         if self.kind == "clean":
             if clean is None:
                 raise ValueError("clean waveform required for kind='clean'")
@@ -248,9 +254,13 @@ class FrontendRunner:
             )
         else:
             raise ValueError(f"Unsupported frontend: {self.kind}")
+        return out
 
-        if self.oa_beta > 0.0:
-            out = (1.0 - self.oa_beta) * out + self.oa_beta * wave
+    @torch.inference_mode()
+    def enhance(self, mixture: torch.Tensor, clean: torch.Tensor | None = None) -> torch.Tensor:
+        out = self.enhance_raw(mixture, clean=clean)
+        if self.oa_beta > 0.0 and self.kind not in ("clean", "mixed"):
+            out = (1.0 - self.oa_beta) * out + self.oa_beta * mixture.to(self.device)
         return out
 
 
@@ -375,6 +385,24 @@ def run_benchmark(runner: FrontendRunner, seconds: float = 10.0, warmup: int = 5
     }
 
 
+def _beta_out_dir(base_dir: Path, beta: float, single_mode: bool) -> Path:
+    if single_mode or abs(beta) < 1e-9:
+        return base_dir
+    tag = f"oa{int(round(beta * 10)):02d}"
+    return base_dir.parent / f"{base_dir.name}_{tag}"
+
+
+def _summary_complete(out_dir: Path, expected_items: int) -> bool:
+    summary_path = out_dir / "summary.json"
+    if not summary_path.exists():
+        return False
+    try:
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+        return int(data.get("overall", {}).get("num_items", 0)) >= expected_items
+    except Exception:
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -387,6 +415,11 @@ def main() -> None:
     parser.add_argument("--htdemucs-name", default="htdemucs")
     parser.add_argument("--oa-beta", type=float, default=0.0)
     parser.add_argument(
+        "--oa-betas",
+        default="",
+        help="Comma-separated OA betas evaluated in a SINGLE frontend forward pass (e.g. '0.0,0.2').",
+    )
+    parser.add_argument(
         "--backend",
         choices=("wav2vec2_base", "wav2vec2_large", "hubert_large", "whisper_base", "whisper_small"),
         default="wav2vec2_base",
@@ -397,21 +430,22 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--no-pesq", action="store_true")
     parser.add_argument("--no-stoi", action="store_true")
+    parser.add_argument("--flush-every", type=int, default=20, help="Flush Drive JSONL every N utterances.")
+    parser.add_argument("--tqdm-interval", type=float, default=10.0, help="Seconds between progress updates.")
     parser.add_argument("--benchmark", action="store_true")
     args = parser.parse_args()
 
     device = torch.device(args.device)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    runner = FrontendRunner(
-        kind=args.frontend_kind,
-        device=device,
-        frontend_ckpt=args.frontend,
-        estimator_ckpt=args.estimator,
-        htdemucs_name=args.htdemucs_name,
-        oa_beta=args.oa_beta,
-    )
-
     if args.benchmark:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        runner = FrontendRunner(
+            kind=args.frontend_kind,
+            device=device,
+            frontend_ckpt=args.frontend,
+            estimator_ckpt=args.estimator,
+            htdemucs_name=args.htdemucs_name,
+            oa_beta=args.oa_beta,
+        )
         bench = run_benchmark(runner)
         (args.out_dir / "benchmark.json").write_text(json.dumps(bench, indent=2), encoding="utf-8")
         print(json.dumps(bench, indent=2))
@@ -420,69 +454,158 @@ def main() -> None:
     if args.manifest is None:
         parser.error("--manifest is required unless --benchmark is set")
 
-    asr = ASRBackend(args.backend, device=device)
     items = [json.loads(line) for line in args.manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
     if args.limit > 0:
         items = items[: args.limit]
+    valid_items = [it for it in items if normalize_text(it["text"])]
 
-    utt_path = args.out_dir / "utterances.jsonl"
-    done_rows: dict[str, dict] = {}
-    if utt_path.exists():
-        for line in utt_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                row = json.loads(line)
-                done_rows[row["id"]] = row
+    if args.oa_betas.strip():
+        betas = [float(x) for x in args.oa_betas.split(",") if x.strip()]
+        single_mode = False
+    else:
+        betas = [float(args.oa_beta)]
+        single_mode = True
 
-    with utt_path.open("a", encoding="utf-8") as fh:
-        for item in tqdm(items, desc=f"{args.frontend_kind} | {args.backend}"):
-            if item["id"] in done_rows:
-                continue
-            ref_text = normalize_text(item["text"])
-            if not ref_text:
-                continue
-            mixture, clean = mix_item(item)
-            enhanced = runner.enhance(mixture, clean=clean)
-            hyp_text = asr.transcribe(enhanced)
-            align = word_alignment(ref_text, hyp_text)
+    targets: list[tuple[float, Path]] = [(b, _beta_out_dir(args.out_dir, b, single_mode)) for b in betas]
+    if all(_summary_complete(d, len(valid_items)) for _, d in targets):
+        for b, d in targets:
+            data = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+            print(f"[skip] {d.name} already complete (WER={data['overall']['wer_pct']:.3f}%)")
+        return
 
-            enh_cpu = enhanced.detach().cpu()
-            is_clean = bool(item.get("clean")) or not item.get("music_audio")
-            if is_clean:
-                snri = None
+    # Load existing partial rows per beta target
+    done_by_beta: dict[float, dict[str, dict]] = {}
+    for b, d in targets:
+        d.mkdir(parents=True, exist_ok=True)
+        utt_path = d / "utterances.jsonl"
+        done: dict[str, dict] = {}
+        if utt_path.exists():
+            for line in utt_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    try:
+                        row = json.loads(line)
+                        done[row["id"]] = row
+                    except Exception:
+                        continue
+        done_by_beta[b] = done
+
+    runner = FrontendRunner(
+        kind=args.frontend_kind,
+        device=device,
+        frontend_ckpt=args.frontend,
+        estimator_ckpt=args.estimator,
+        htdemucs_name=args.htdemucs_name,
+        oa_beta=0.0,
+    )
+    asr = ASRBackend(args.backend, device=device)
+
+    enable_pesq = not args.no_pesq
+    enable_stoi = not args.no_stoi
+    handles = {b: (d / "utterances.jsonl").open("a", encoding="utf-8") for b, d in targets}
+    pending_writes = {b: 0 for b, _ in targets}
+    pending_futures: list[tuple[float, dict, Future]] = []
+
+    def _drain_futures(force_all: bool = False) -> None:
+        nonlocal pending_futures
+        still: list[tuple[float, dict, Future]] = []
+        for b, row_base, fut in pending_futures:
+            if force_all or fut.done():
+                stoi_val, pesq_val = fut.result()
+                row_base["stoi"] = stoi_val
+                row_base["pesq"] = pesq_val
+                handles[b].write(json.dumps(row_base, ensure_ascii=False) + "\n")
+                done_by_beta[b][row_base["id"]] = row_base
+                pending_writes[b] += 1
+                if pending_writes[b] >= args.flush_every:
+                    handles[b].flush()
+                    pending_writes[b] = 0
             else:
-                snri = si_snr_db(enh_cpu, clean) - si_snr_db(mixture, clean)
-            stoi_val, pesq_val = compute_quality_metrics(
-                enh_cpu.numpy(), clean.numpy(), enable_pesq=not args.no_pesq, enable_stoi=not args.no_stoi
+                still.append((b, row_base, fut))
+        pending_futures = still
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pbar = tqdm(
+                valid_items,
+                desc=f"{args.frontend_kind} | {args.backend}",
+                mininterval=args.tqdm_interval,
+                miniters=10,
             )
+            for item in pbar:
+                needed_betas = [b for b, _ in targets if item["id"] not in done_by_beta[b]]
+                if not needed_betas:
+                    continue
 
-            row = {
-                "id": item["id"],
-                "snr_db": None if is_clean else float(item["snr_db"]),
-                "music_audio": item.get("music_audio", ""),
-                "ref": ref_text,
-                "hyp": hyp_text,
-                **align,
-                "si_snri": snri,
-                "stoi": stoi_val,
-                "pesq": pesq_val,
-            }
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                ref_text = normalize_text(item["text"])
+                mixture, clean = mix_item(item)
+                raw_enhanced = runner.enhance_raw(mixture, clean=clean)
+                mix_dev = mixture.to(device)
+                is_clean = bool(item.get("clean")) or not item.get("music_audio")
+                mix_si_snr = None if is_clean else si_snr_db(mixture, clean)
+                clean_np = clean.numpy()
+
+                for b in needed_betas:
+                    if b > 0.0 and args.frontend_kind not in ("clean", "mixed"):
+                        enh = (1.0 - b) * raw_enhanced + b * mix_dev
+                    else:
+                        enh = raw_enhanced
+                    hyp_text = asr.transcribe(enh)
+                    align = word_alignment(ref_text, hyp_text)
+                    enh_cpu = enh.detach().cpu()
+                    snri = None if is_clean else (si_snr_db(enh_cpu, clean) - mix_si_snr)
+                    row_base = {
+                        "id": item["id"],
+                        "snr_db": None if is_clean else float(item["snr_db"]),
+                        "music_audio": item.get("music_audio", ""),
+                        "ref": ref_text,
+                        "hyp": hyp_text,
+                        **align,
+                        "si_snri": snri,
+                        "stoi": None,
+                        "pesq": None,
+                    }
+                    if enable_pesq or enable_stoi:
+                        fut = pool.submit(
+                            compute_quality_metrics,
+                            enh_cpu.numpy(),
+                            clean_np,
+                            enable_pesq,
+                            enable_stoi,
+                        )
+                        pending_futures.append((b, row_base, fut))
+                    else:
+                        handles[b].write(json.dumps(row_base, ensure_ascii=False) + "\n")
+                        done_by_beta[b][row_base["id"]] = row_base
+                        pending_writes[b] += 1
+                        if pending_writes[b] >= args.flush_every:
+                            handles[b].flush()
+                            pending_writes[b] = 0
+
+                # Backpressure so CPU queue doesn't grow unbounded
+                if len(pending_futures) >= 8:
+                    _drain_futures(force_all=False)
+
+            _drain_futures(force_all=True)
+    finally:
+        for b, fh in handles.items():
             fh.flush()
-            done_rows[row["id"]] = row
+            fh.close()
 
-    ordered = [done_rows[it["id"]] for it in items if it["id"] in done_rows]
-    summary = {
-        "frontend_kind": args.frontend_kind,
-        "frontend_ckpt": str(args.frontend) if args.frontend else None,
-        "estimator_ckpt": str(args.estimator) if args.estimator else None,
-        "oa_beta": args.oa_beta,
-        "backend": args.backend,
-        "manifest": str(args.manifest),
-        "params_m": round(runner.params / 1e6, 4),
-        **aggregate_rows(ordered),
-    }
-    (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps(summary["overall"], indent=2))
+    for b, d in targets:
+        ordered = [done_by_beta[b][it["id"]] for it in valid_items if it["id"] in done_by_beta[b]]
+        summary = {
+            "frontend_kind": args.frontend_kind,
+            "frontend_ckpt": str(args.frontend) if args.frontend else None,
+            "estimator_ckpt": str(args.estimator) if args.estimator else None,
+            "oa_beta": b,
+            "backend": args.backend,
+            "manifest": str(args.manifest),
+            "params_m": round(runner.params / 1e6, 4),
+            **aggregate_rows(ordered),
+        }
+        (d / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[done] {d.name}: WER={summary['overall']['wer_pct']:.3f}%, SI-SNRi={summary['overall']['si_snri']}, STOI={summary['overall']['stoi']}, PESQ={summary['overall']['pesq']}")
+
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
