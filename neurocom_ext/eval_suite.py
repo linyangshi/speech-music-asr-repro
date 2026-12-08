@@ -246,7 +246,9 @@ class FrontendRunner:
 
             up = torchaudio.functional.resample(wave.unsqueeze(0), RATE, self.demucs_sr)
             stereo = up.repeat(2, 1).unsqueeze(0)
-            sources = apply_model(self.model, stereo, device=self.device, progress=False, split=True)
+            sources = apply_model(
+                self.model, stereo, device=self.device, shifts=0, progress=False, split=True
+            )
             vocals = sources[0, self.vocals_idx].mean(dim=0, keepdim=True)
             out = torchaudio.functional.resample(vocals, self.demucs_sr, RATE).squeeze(0)
             out = out[: wave.numel()] if out.numel() >= wave.numel() else torch.nn.functional.pad(
