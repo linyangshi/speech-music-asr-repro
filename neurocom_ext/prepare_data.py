@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 import urllib.request
 import zipfile
@@ -91,7 +93,29 @@ def download_resumable(url: str, dest_dir: Path) -> Path:
 
 
 def extract_tar(archive: Path, dest_dir: Path, member_prefix: str | None = None) -> None:
+    """Fast native tar extraction (10-30x faster than Python tarfile on Google Drive FUSE)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    tar_bin = shutil.which("tar")
+    if tar_bin:
+        # If archive lives on Google Drive FUSE, sequential copy to local /tmp first avoids
+        # tiny-chunk FUSE stalls and speeds up 6GB archives from ~60 min to ~2 min.
+        local_tmp = None
+        src = archive
+        if "/drive/" in str(archive):
+            local_tmp = Path("/tmp") / archive.name
+            print(f"[copy->ssd] {archive.name} -> {local_tmp}", flush=True)
+            shutil.copyfile(archive, local_tmp)
+            src = local_tmp
+        try:
+            cmd = [tar_bin, "-xf", str(src), "-C", str(dest_dir)]
+            if member_prefix is not None:
+                cmd.append(member_prefix)
+            subprocess.run(cmd, check=True)
+            return
+        finally:
+            if local_tmp is not None and local_tmp.exists():
+                local_tmp.unlink()
+
     with tarfile.open(archive, "r:*") as tf:
         if member_prefix is None:
             tf.extractall(dest_dir)
@@ -101,7 +125,24 @@ def extract_tar(archive: Path, dest_dir: Path, member_prefix: str | None = None)
 
 
 def extract_zip(archive: Path, dest_dir: Path) -> None:
+    """Fast native unzip extraction (avoids slow Python zipfile over Drive FUSE)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    unzip_bin = shutil.which("unzip")
+    if unzip_bin:
+        local_tmp = None
+        src = archive
+        if "/drive/" in str(archive):
+            local_tmp = Path("/tmp") / archive.name
+            print(f"[copy->ssd] {archive.name} -> {local_tmp}", flush=True)
+            shutil.copyfile(archive, local_tmp)
+            src = local_tmp
+        try:
+            subprocess.run([unzip_bin, "-q", "-o", str(src), "-d", str(dest_dir)], check=True)
+            return
+        finally:
+            if local_tmp is not None and local_tmp.exists():
+                local_tmp.unlink()
+
     with zipfile.ZipFile(archive, "r") as zf:
         zf.extractall(dest_dir)
 
