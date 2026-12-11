@@ -414,6 +414,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=12_000)
     parser.add_argument("--fc-start-step", type=int, default=9_000)
     parser.add_argument("--batch-size", type=int, default=12)
+    parser.add_argument("--micro-batch", type=int, default=4, help="Micro-batch size for grad accumulation (keeps VRAM <10GB with FC loss).")
     parser.add_argument("--seed", type=int, default=3407)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--save-every", type=int, default=2000)
@@ -490,33 +491,43 @@ def main() -> None:
 
             mixed = mixed.to(device, non_blocking=True)
             clean = clean.to(device, non_blocking=True)
-            mix_spec = torch.stack([base.legacy.complex_stft(w, n_fft=N_FFT, hop_length=HOP) for w in mixed])
-            cln_spec = torch.stack([base.legacy.complex_stft(w, n_fft=N_FFT, hop_length=HOP) for w in clean])
+            fc_w = (
+                fc_weight_at(step - args.fc_start_step, target_weight=0.02, ramp_steps=500)
+                if step >= args.fc_start_step
+                else 0.0
+            )
 
             optimizer.zero_grad(set_to_none=True)
-            pred_spec = model(mix_spec)
-            pred_wave = torch.stack(
-                [base.legacy.complex_istft(s, length=mixed.shape[-1], n_fft=N_FFT, hop_length=HOP) for s in pred_spec]
-            )
-            l_spec = spectral_loss(pred_spec, cln_spec)
-            l_sisnr = neg_si_snr_loss(pred_wave, clean)
+            mb = max(1, min(args.micro_batch, args.batch_size))
+            n_chunks = (mixed.shape[0] + mb - 1) // mb
+            step_loss_val, step_spec_val, step_fc_val = 0.0, 0.0, 0.0
 
-            if step >= args.fc_start_step:
-                fc_w = fc_weight_at(step - args.fc_start_step, target_weight=0.02, ramp_steps=500)
-                l_fc = fc_criterion(pred_wave, clean)
-            else:
-                fc_w = 0.0
-                l_fc = l_spec.new_zeros(())
+            for ci in range(n_chunks):
+                s_idx, e_idx = ci * mb, min(mixed.shape[0], (ci + 1) * mb)
+                m_sub, c_sub = mixed[s_idx:e_idx], clean[s_idx:e_idx]
+                mix_spec = torch.stack([base.legacy.complex_stft(w, n_fft=N_FFT, hop_length=HOP) for w in m_sub])
+                cln_spec = torch.stack([base.legacy.complex_stft(w, n_fft=N_FFT, hop_length=HOP) for w in c_sub])
+                pred_spec = model(mix_spec)
+                pred_wave = torch.stack(
+                    [base.legacy.complex_istft(s, length=m_sub.shape[-1], n_fft=N_FFT, hop_length=HOP) for s in pred_spec]
+                )
+                l_spec = spectral_loss(pred_spec, cln_spec)
+                l_sisnr = neg_si_snr_loss(pred_wave, c_sub)
+                l_fc = fc_criterion(pred_wave, c_sub) if fc_w > 0.0 else l_spec.new_zeros(())
+                loss_chunk = (l_spec + 1e-3 * l_sisnr + fc_w * l_fc) / n_chunks
+                loss_chunk.backward()
+                step_loss_val += float(loss_chunk.detach())
+                step_spec_val += float(l_spec.detach()) / n_chunks
+                step_fc_val += float(l_fc.detach()) / n_chunks
+                del mix_spec, cln_spec, pred_spec, pred_wave, l_spec, l_sisnr, l_fc, loss_chunk
 
-            loss = l_spec + 1e-3 * l_sisnr + fc_w * l_fc
-            loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
             step += 1
-            acc_loss += float(loss.detach())
-            acc_spec += float(l_spec.detach())
-            acc_fc += float(l_fc.detach())
+            acc_loss += step_loss_val
+            acc_spec += step_spec_val
+            acc_fc += step_fc_val
             cnt += 1
 
             if step % 500 == 0 or step == args.steps:
